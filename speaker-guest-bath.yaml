@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-guest-bath
+  friendly_name: Guest Bath Speaker
+  ap_ssid: Guest Bath Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_max98357a.yaml

@@ -1,0 +1,17 @@
+# Sendspin speaker — MAX98357A variant (built-in class-D amp, mono)
+# ─────────────────────────────────────────────────────────────────────────────
+# ESP32-S3 N16R8 devkit   16MB quad flash, 8MB octal PSRAM
+# MAX98357A I2S amp       Mono class-D; drives a passive speaker directly
+#
+# SD does double duty: shutdown AND channel select, chosen by its voltage.
+# The carrier's resistor from SD to 3V3 (with the chip's internal pull-down)
+# sets the (L+R)/2 mix level. Driving SD to a hard 3V3 would select LEFT only,
+# so GPIO4 is open-drain: it pulls SD low to mute and releases it to unmute,
+# letting the resistor set the mix level.
+# ─────────────────────────────────────────────────────────────────────────────
+
+substitutions:
+  mute_open_drain: "true"
+
+packages:
+  core: !include sendspin_speaker.yaml

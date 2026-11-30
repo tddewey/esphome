@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-upper-bedroom
+  friendly_name: Upper Bedroom Speaker
+  ap_ssid: Upper Bedroom Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_pcm5102.yaml

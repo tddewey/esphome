@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-lower-deck
+  friendly_name: Lower Deck Speaker
+  ap_ssid: Lower Deck Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_pcm5102.yaml

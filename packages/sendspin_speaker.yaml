@@ -1,0 +1,113 @@
+# Sendspin speaker — shared core (ESP32-S3 N16R8 on the speaker carrier PCB)
+# ─────────────────────────────────────────────────────────────────────────────
+# Don't include this directly from a device file. Include one of the
+# DAC/amp variants instead, which pull this in:
+#   packages/sendspin_speaker_pcm5102.yaml
+#   packages/sendspin_speaker_max98357a.yaml
+#
+# Device files must set: name, friendly_name, ap_ssid (max 32 chars).
+#
+# Carrier PCB wiring (ESP32-S3 → DAC/amp)
+#   GPIO4  → MUTE (PCM5102 XSMT / MAX98357A SD) — low = muted
+#   GPIO5  → BCLK
+#   GPIO6  → LRCLK
+#   GPIO7  → DIN
+#
+# Avoid on N16R8: GPIO26-37 (flash/octal PSRAM), GPIO0/3/45/46 (strapping),
+# GPIO19/20 (USB).
+# ─────────────────────────────────────────────────────────────────────────────
+
+substitutions:
+  mute_pin: GPIO4
+  i2s_bclk_pin: GPIO5
+  i2s_lrclk_pin: GPIO6
+  i2s_dout_pin: GPIO7
+  # Variants override this. Open-drain lets an external pull-up set the
+  # "unmuted" level instead of the GPIO driving 3V3 (see MAX98357A variant).
+  mute_open_drain: "false"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # A heap assert in lwip (tlsf_malloc) crashed the device at FLAC stream
+      # start. Keep internal RAM free by sending allocations >=256 B to PSRAM.
+      # Not proven to be the fix, but harmless and stable over many stream
+      # starts (heap and PSRAM levels stay flat).
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "256"
+
+psram:
+  mode: octal
+  speed: 80MHz
+  ignore_not_found: false
+
+packages:
+  base: !include base.yaml
+  diagnostics: !include diagnostics.yaml
+
+# SSID/password come from base.yaml (wifi_ssid / wifi_password).
+wifi:
+  # Radio sleep between beacons can jitter the audio stream.
+  power_save_mode: none
+  # Prototype: full-power TX bursts sagged the 3V3 rail feeding the PCM5102
+  # and clicked on reconnect; 8.5dB fixed it. Back at full power to test on
+  # the carrier PCB. Re-enable if clicks return.
+  # output_power: 8.5dB
+
+i2s_audio:
+  i2s_lrclk_pin: ${i2s_lrclk_pin}
+  i2s_bclk_pin: ${i2s_bclk_pin}
+
+speaker:
+  - platform: i2s_audio
+    id: dac_speaker
+    dac_type: external
+    i2s_dout_pin: ${i2s_dout_pin}
+    # Stereo for both variants. The MAX98357A downmixes (L+R)/2 in hardware.
+    channel: stereo
+    sample_rate: 48000
+    # Keep BCLK/LRCLK running between tracks so the DAC's PLL stays locked;
+    # stopping/restarting the clock causes pops at play start.
+    timeout: never
+
+# Mute: exposed in Home Assistant, and also driven by playback state below.
+# ON = muted (pin low). Boots muted.
+switch:
+  - platform: gpio
+    id: mute
+    name: "Mute"
+    icon: mdi:volume-off
+    restore_mode: ALWAYS_ON
+    inverted: true
+    pin:
+      number: ${mute_pin}
+      mode:
+        output: true
+        open_drain: ${mute_open_drain}
+        pullup: false
+
+sendspin:
+
+media_source:
+  - platform: sendspin
+    id: sendspin_source
+
+media_player:
+  - platform: speaker_source
+    id: speaker_player
+    name: None
+    volume_initial: 0.3
+    media_pipeline:
+      speaker: dac_speaker
+      format: FLAC
+      sources:
+        - sendspin_source
+    # Unmute only while playing; mute when paused or idle to kill idle noise.
+    on_play:
+      - switch.turn_off: mute
+    on_pause:
+      - switch.turn_on: mute
+    on_idle:
+      - switch.turn_on: mute
