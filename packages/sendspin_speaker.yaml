@@ -72,14 +72,43 @@ speaker:
     # stopping/restarting the clock causes pops at play start.
     timeout: never
 
-# Mute: exposed in Home Assistant, and also driven by playback state below.
-# ON = muted (pin low). Boots muted.
-switch:
+  # The mixer exists for its ducking ramp: a gain stage after the volume
+  # slider, so ducking never moves the volume in HA / Music Assistant.
+  - platform: mixer
+    id: mixer_out
+    output_speaker: dac_speaker
+    task_stack_in_psram: true
+    source_speakers:
+      - id: media_input
+      # Unused. The mixer requires two inputs; this could carry announcements.
+      - id: spare_input
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Mute & ducking
+#
+# Hardware mute pin = user mute (Mute switch, or ducked to 60) OR not playing.
+#
+# duck(db 0-60, duration s), callable from HA as esphome.<name>_duck:
+#   < 60  If muted: jump gain to -60 dB, release mute. Then ramp to db.
+#   = 60  Ramp to -60 dB, jump to silence, pull mute. No-op if already muted.
+# fade_stop(duration s): duck to 60, stop playback, reset attenuation to 0.
+# ─────────────────────────────────────────────────────────────────────────────
+
+globals:
+  - id: user_muted
+    type: bool
+    initial_value: "false"
+  - id: playing
+    type: bool
+    initial_value: "false"
+  - id: attenuation_db
+    type: int
+    initial_value: "0"
+
+output:
   - platform: gpio
-    id: mute
-    name: "Mute"
-    icon: mdi:volume-off
-    restore_mode: ALWAYS_ON
+    id: mute_pin_out
+    # ON = muted (pin low).
     inverted: true
     pin:
       number: ${mute_pin}
@@ -87,6 +116,141 @@ switch:
         output: true
         open_drain: ${mute_open_drain}
         pullup: false
+
+switch:
+  - platform: template
+    id: mute
+    name: "Mute"
+    icon: mdi:volume-off
+    lambda: return id(user_muted);
+    # Instant. Unmuting returns to the current attenuation, or to 0 dB if it
+    # was muted by ducking to 60.
+    turn_on_action:
+      - script.stop: duck_script
+      - lambda: id(user_muted) = true;
+      - script.execute: apply_mute_pin
+    turn_off_action:
+      - script.stop: duck_script
+      - if:
+          condition:
+            lambda: return id(attenuation_db) >= 60;
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_input
+                decibel_reduction: 0
+            - lambda: id(attenuation_db) = 0;
+            - component.update: attenuation
+      - lambda: id(user_muted) = false;
+      - script.execute: apply_mute_pin
+
+sensor:
+  - platform: template
+    id: attenuation
+    name: "Attenuation"
+    icon: mdi:volume-minus
+    unit_of_measurement: dB
+    accuracy_decimals: 0
+    update_interval: never
+    lambda: return (float) id(attenuation_db);
+
+script:
+  - id: apply_mute_pin
+    then:
+      - lambda: |-
+          if (id(user_muted) || !id(playing)) {
+            id(mute_pin_out).turn_on();
+          } else {
+            id(mute_pin_out).turn_off();
+          }
+      - lambda: id(mute).publish_state(id(user_muted));
+
+  - id: duck_script
+    # A new call interrupts a fade in flight; the ramp retargets from wherever
+    # it is.
+    mode: restart
+    parameters:
+      db: int
+      duration_ms: int
+    then:
+      - if:
+          condition:
+            lambda: return db >= 60;
+          then:
+            - if:
+                condition:
+                  lambda: return !id(user_muted);
+                then:
+                  - lambda: id(attenuation_db) = 60;
+                  - component.update: attenuation
+                  - mixer_speaker.apply_ducking:
+                      id: media_input
+                      decibel_reduction: 60
+                      duration: !lambda return duration_ms;
+                  - delay: !lambda return duration_ms;
+                  # 173+ dB is digital silence.
+                  - mixer_speaker.apply_ducking:
+                      id: media_input
+                      decibel_reduction: 255
+                  - lambda: id(user_muted) = true;
+                  - script.execute: apply_mute_pin
+          else:
+            - if:
+                condition:
+                  lambda: return id(user_muted);
+                then:
+                  # Start from inaudible, not from whatever level was active
+                  # when the pin was pulled.
+                  - mixer_speaker.apply_ducking:
+                      id: media_input
+                      decibel_reduction: 60
+                  - lambda: id(user_muted) = false;
+                  - script.execute: apply_mute_pin
+            - lambda: 'id(attenuation_db) = db < 0 ? 0 : db;'
+            - component.update: attenuation
+            - mixer_speaker.apply_ducking:
+                id: media_input
+                decibel_reduction: !lambda 'return db < 0 ? 0 : db;'
+                duration: !lambda return duration_ms;
+
+  - id: fade_stop_script
+    mode: restart
+    parameters:
+      duration_ms: int
+    then:
+      - script.execute:
+          id: duck_script
+          db: 60
+          duration_ms: !lambda return duration_ms;
+      - script.wait: duck_script
+      - media_player.stop: speaker_player
+      # Ready for the next play: full level, pin follows playback again.
+      - mixer_speaker.apply_ducking:
+          id: media_input
+          decibel_reduction: 0
+      - lambda: |-
+          id(attenuation_db) = 0;
+          id(user_muted) = false;
+      - component.update: attenuation
+      - script.execute: apply_mute_pin
+
+api:
+  actions:
+    - action: duck
+      variables:
+        db: int
+        duration: float
+      then:
+        - script.execute:
+            id: duck_script
+            db: !lambda return db;
+            duration_ms: !lambda return (int) (duration * 1000);
+    - action: fade_stop
+      variables:
+        duration: float
+      then:
+        - script.execute:
+            id: fade_stop_script
+            duration_ms: !lambda return (int) (duration * 1000);
 
 sendspin:
 
@@ -100,14 +264,17 @@ media_player:
     name: None
     volume_initial: 0.3
     media_pipeline:
-      speaker: dac_speaker
+      speaker: media_input
       format: FLAC
       sources:
         - sendspin_source
-    # Unmute only while playing; mute when paused or idle to kill idle noise.
+    # Pin stays muted while paused/idle to kill idle noise.
     on_play:
-      - switch.turn_off: mute
+      - lambda: id(playing) = true;
+      - script.execute: apply_mute_pin
     on_pause:
-      - switch.turn_on: mute
+      - lambda: id(playing) = false;
+      - script.execute: apply_mute_pin
     on_idle:
-      - switch.turn_on: mute
+      - lambda: id(playing) = false;
+      - script.execute: apply_mute_pin
