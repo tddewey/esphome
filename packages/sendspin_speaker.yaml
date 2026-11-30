@@ -128,7 +128,7 @@ switch:
     turn_on_action:
       - script.stop: duck_script
       - lambda: id(user_muted) = true;
-      - script.execute: apply_mute_pin
+      - script.execute: set_mute_pin
     turn_off_action:
       - script.stop: duck_script
       - if:
@@ -141,7 +141,7 @@ switch:
             - lambda: id(attenuation_db) = 0;
             - component.update: attenuation
       - lambda: id(user_muted) = false;
-      - script.execute: apply_mute_pin
+      - script.execute: set_mute_pin
 
 sensor:
   - platform: template
@@ -154,7 +154,10 @@ sensor:
     lambda: return (float) id(attenuation_db);
 
 script:
-  - id: apply_mute_pin
+  # The only writer of the mute pin. The pin is derived from two inputs,
+  # user_muted and playing, so callers update those and run this rather than
+  # driving the pin directly (which could unmute against the other input).
+  - id: set_mute_pin
     then:
       - lambda: |-
           if (id(user_muted) || !id(playing)) {
@@ -192,7 +195,7 @@ script:
                       id: media_input
                       decibel_reduction: 255
                   - lambda: id(user_muted) = true;
-                  - script.execute: apply_mute_pin
+                  - script.execute: set_mute_pin
           else:
             - if:
                 condition:
@@ -204,7 +207,7 @@ script:
                       id: media_input
                       decibel_reduction: 60
                   - lambda: id(user_muted) = false;
-                  - script.execute: apply_mute_pin
+                  - script.execute: set_mute_pin
             - lambda: 'id(attenuation_db) = db < 0 ? 0 : db;'
             - component.update: attenuation
             - mixer_speaker.apply_ducking:
@@ -231,7 +234,7 @@ script:
           id(attenuation_db) = 0;
           id(user_muted) = false;
       - component.update: attenuation
-      - script.execute: apply_mute_pin
+      - script.execute: set_mute_pin
 
 api:
   actions:
@@ -271,10 +274,10 @@ media_player:
     # Pin stays muted while paused/idle to kill idle noise.
     on_play:
       - lambda: id(playing) = true;
-      - script.execute: apply_mute_pin
+      - script.execute: set_mute_pin
     on_pause:
       - lambda: id(playing) = false;
-      - script.execute: apply_mute_pin
+      - script.execute: set_mute_pin
     on_idle:
       - lambda: id(playing) = false;
-      - script.execute: apply_mute_pin
+      - script.execute: set_mute_pin
