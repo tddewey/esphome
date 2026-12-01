@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-front-entry
+  friendly_name: Front Entry Speaker
+  ap_ssid: Front Entry Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_pcm5102.yaml
