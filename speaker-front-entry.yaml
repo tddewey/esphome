@@ -4,4 +4,4 @@ substitutions:
   ap_ssid: Front Entry Speaker
 
 packages:
-  speaker: !include packages/sendspin_speaker_pcm5102.yaml
+  speaker: !include packages/sendspin_speaker_max98357a.yaml
