@@ -96,10 +96,14 @@ speaker:
 #
 # Hardware mute pin = user mute (Mute switch, or ducked to 50) OR not playing.
 #
-# duck(db 0-50, duration s), callable from HA as esphome.<name>_duck:
-#   < 50  If muted: jump gain to -50 dB, release mute. Then ramp to db.
+# duck(attenuation 0-50 dB, duration_seconds), callable from HA as esphome.<name>_duck:
+#   < 50  If muted: jump gain to -50 dB, release mute. Then ramp to attenuation.
 #   = 50  Ramp to -50 dB, jump to silence, pull mute. No-op if already muted.
-# fade_stop(duration s): duck to 50, stop playback, reset attenuation to 0.
+# fade_stop(duration_seconds): duck to 50, stop playback, reset attenuation to 0.
+#
+# The Attenuation number entity shows the current attenuation and sets it
+# instantly (no ramp) when changed from HA. Setting 50 mutes; setting < 50 on a
+# muted speaker unmutes.
 # ─────────────────────────────────────────────────────────────────────────────
 
 globals:
@@ -147,19 +151,27 @@ switch:
                 id: media_input
                 decibel_reduction: 0
             - lambda: id(attenuation_db) = 0;
-            - component.update: attenuation
+            - component.update: attenuation_input
       - lambda: id(user_muted) = false;
       - script.execute: set_mute_pin
 
-sensor:
+number:
   - platform: template
-    id: attenuation
+    id: attenuation_input
     name: "Attenuation"
     icon: mdi:volume-minus
     unit_of_measurement: dB
-    accuracy_decimals: 0
+    min_value: 0
+    max_value: 50
+    step: 1
+    mode: box
     update_interval: never
     lambda: return (float) id(attenuation_db);
+    set_action:
+      - script.execute:
+          id: duck_script
+          attenuation: !lambda return (int) x;
+          duration_ms: 0
 
 script:
   # The only writer of the mute pin. The pin is derived from two inputs,
@@ -180,19 +192,19 @@ script:
     # it is.
     mode: restart
     parameters:
-      db: int
+      attenuation: int
       duration_ms: int
     then:
       - if:
           condition:
-            lambda: return db >= 50;
+            lambda: return attenuation >= 50;
           then:
             - if:
                 condition:
                   lambda: return !id(user_muted);
                 then:
                   - lambda: id(attenuation_db) = 50;
-                  - component.update: attenuation
+                  - component.update: attenuation_input
                   - mixer_speaker.apply_ducking:
                       id: media_input
                       decibel_reduction: 50
@@ -216,11 +228,11 @@ script:
                       decibel_reduction: 50
                   - lambda: id(user_muted) = false;
                   - script.execute: set_mute_pin
-            - lambda: 'id(attenuation_db) = db < 0 ? 0 : db;'
-            - component.update: attenuation
+            - lambda: 'id(attenuation_db) = attenuation < 0 ? 0 : attenuation;'
+            - component.update: attenuation_input
             - mixer_speaker.apply_ducking:
                 id: media_input
-                decibel_reduction: !lambda 'return db < 0 ? 0 : db;'
+                decibel_reduction: !lambda 'return attenuation < 0 ? 0 : attenuation;'
                 duration: !lambda return duration_ms;
 
   - id: fade_stop_script
@@ -230,7 +242,7 @@ script:
     then:
       - script.execute:
           id: duck_script
-          db: 50
+          attenuation: 50
           duration_ms: !lambda return duration_ms;
       - script.wait: duck_script
       - media_player.stop: speaker_player
@@ -241,27 +253,35 @@ script:
       - lambda: |-
           id(attenuation_db) = 0;
           id(user_muted) = false;
-      - component.update: attenuation
+      - component.update: attenuation_input
       - script.execute: set_mute_pin
 
 api:
   actions:
     - action: duck
+      description: Ramp the volume reduction to a target level; 50 dB mutes.
       variables:
-        db: int
-        duration: float
+        attenuation:
+          type: int
+          description: Attenuation (dB), 0-50
+        duration_seconds:
+          type: float
+          description: Duration (seconds)
       then:
         - script.execute:
             id: duck_script
-            db: !lambda return db;
-            duration_ms: !lambda return (int) (duration * 1000);
+            attenuation: !lambda return attenuation;
+            duration_ms: !lambda return (int) (duration_seconds * 1000);
     - action: fade_stop
+      description: Fade to silence, stop playback, then reset attenuation to 0.
       variables:
-        duration: float
+        duration_seconds:
+          type: float
+          description: Duration (seconds)
       then:
         - script.execute:
             id: fade_stop_script
-            duration_ms: !lambda return (int) (duration * 1000);
+            duration_ms: !lambda return (int) (duration_seconds * 1000);
 
 sendspin:
 
