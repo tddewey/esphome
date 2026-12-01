@@ -22,9 +22,10 @@ substitutions:
   i2s_bclk_pin: GPIO5
   i2s_lrclk_pin: GPIO6
   i2s_dout_pin: GPIO7
-  # Variants override this. Open-drain lets an external pull-up set the
-  # "unmuted" level instead of the GPIO driving 3V3 (see MAX98357A variant).
-  mute_open_drain: "false"
+  # Variants override this: PCM5102 = "false" (push-pull; XSMT needs <20 ns
+  # edges), MAX98357A = "true" (driving SD high selects left channel only).
+  # Defaults to open-drain so an unspecified build can never drive SD high.
+  mute_open_drain: "true"
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -37,6 +38,13 @@ esp32:
       # Not proven to be the fix, but harmless and stable over many stream
       # starts (heap and PSRAM levels stay flat).
       CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "256"
+
+esphome:
+  # Nothing is playing at boot, so mute until playback starts.
+  on_boot:
+    priority: 600
+    then:
+      - script.execute: set_mute_pin
 
 psram:
   mode: octal
