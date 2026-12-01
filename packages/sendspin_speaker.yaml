@@ -94,12 +94,12 @@ speaker:
 # ─────────────────────────────────────────────────────────────────────────────
 # Mute & ducking
 #
-# Hardware mute pin = user mute (Mute switch, or ducked to 60) OR not playing.
+# Hardware mute pin = user mute (Mute switch, or ducked to 50) OR not playing.
 #
-# duck(db 0-60, duration s), callable from HA as esphome.<name>_duck:
-#   < 60  If muted: jump gain to -60 dB, release mute. Then ramp to db.
-#   = 60  Ramp to -60 dB, jump to silence, pull mute. No-op if already muted.
-# fade_stop(duration s): duck to 60, stop playback, reset attenuation to 0.
+# duck(db 0-50, duration s), callable from HA as esphome.<name>_duck:
+#   < 50  If muted: jump gain to -50 dB, release mute. Then ramp to db.
+#   = 50  Ramp to -50 dB, jump to silence, pull mute. No-op if already muted.
+# fade_stop(duration s): duck to 50, stop playback, reset attenuation to 0.
 # ─────────────────────────────────────────────────────────────────────────────
 
 globals:
@@ -132,7 +132,7 @@ switch:
     icon: mdi:volume-off
     lambda: return id(user_muted);
     # Instant. Unmuting returns to the current attenuation, or to 0 dB if it
-    # was muted by ducking to 60.
+    # was muted by ducking to 50.
     turn_on_action:
       - script.stop: duck_script
       - lambda: id(user_muted) = true;
@@ -141,7 +141,7 @@ switch:
       - script.stop: duck_script
       - if:
           condition:
-            lambda: return id(attenuation_db) >= 60;
+            lambda: return id(attenuation_db) >= 50;
           then:
             - mixer_speaker.apply_ducking:
                 id: media_input
@@ -185,23 +185,23 @@ script:
     then:
       - if:
           condition:
-            lambda: return db >= 60;
+            lambda: return db >= 50;
           then:
             - if:
                 condition:
                   lambda: return !id(user_muted);
                 then:
-                  - lambda: id(attenuation_db) = 60;
+                  - lambda: id(attenuation_db) = 50;
                   - component.update: attenuation
                   - mixer_speaker.apply_ducking:
                       id: media_input
-                      decibel_reduction: 60
+                      decibel_reduction: 50
                       duration: !lambda return duration_ms;
                   - delay: !lambda return duration_ms;
-                  # 173+ dB is digital silence.
+                  # 50 dB is the ESPHome max reduction; the mute pin gives true silence.
                   - mixer_speaker.apply_ducking:
                       id: media_input
-                      decibel_reduction: 255
+                      decibel_reduction: 50
                   - lambda: id(user_muted) = true;
                   - script.execute: set_mute_pin
           else:
@@ -213,7 +213,7 @@ script:
                   # when the pin was pulled.
                   - mixer_speaker.apply_ducking:
                       id: media_input
-                      decibel_reduction: 60
+                      decibel_reduction: 50
                   - lambda: id(user_muted) = false;
                   - script.execute: set_mute_pin
             - lambda: 'id(attenuation_db) = db < 0 ? 0 : db;'
@@ -230,7 +230,7 @@ script:
     then:
       - script.execute:
           id: duck_script
-          db: 60
+          db: 50
           duration_ms: !lambda return duration_ms;
       - script.wait: duck_script
       - media_player.stop: speaker_player
