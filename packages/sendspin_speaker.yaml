@@ -55,8 +55,11 @@ packages:
   base: !include base.yaml
   diagnostics: !include diagnostics.yaml
 
-# SSID/password come from base.yaml (wifi_ssid / wifi_password).
+# The speaker fleet is on a different network from the other devices. These
+# override the credentials from base.yaml.
 wifi:
+  ssid: !secret wifi_ssid_fruitwood
+  password: !secret wifi_password_fruitwood
   # Radio sleep between beacons can jitter the audio stream.
   power_save_mode: none
   # Prototype: full-power TX bursts sagged the 3V3 rail feeding the PCM5102
