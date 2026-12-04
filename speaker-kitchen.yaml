@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-kitchen
+  friendly_name: Kitchen Speaker
+  ap_ssid: Kitchen Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_pcm5102.yaml

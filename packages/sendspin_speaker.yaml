@@ -1,0 +1,458 @@
+# Sendspin speaker — shared core (ESP32-S3 N16R8 on the speaker carrier PCB)
+# ─────────────────────────────────────────────────────────────────────────────
+# Don't include this directly from a device file. Include one of the
+# DAC/amp variants instead, which pull this in:
+#   packages/sendspin_speaker_pcm5102.yaml
+#   packages/sendspin_speaker_max98357a.yaml
+#
+# Device files must set: name, friendly_name, ap_ssid (max 32 chars).
+#
+# Carrier PCB wiring (ESP32-S3 → DAC/amp)
+#   GPIO4  → MUTE (PCM5102 XSMT / MAX98357A SD) — low = muted
+#   GPIO5  → BCLK
+#   GPIO6  → LRCLK
+#   GPIO7  → DIN
+#   GPIO48 → onboard WS2812 RGB LED on the dev board (GPIO38 on some revisions)
+#
+# Avoid on N16R8: GPIO26-37 (flash/octal PSRAM), GPIO0/3/45/46 (strapping),
+# GPIO19/20 (USB).
+#
+# Next carrier revision: add rail voltage sensing, 100k/100k dividers with
+# 100nF to GND: 5V → GPIO1, 3V3 → GPIO2 (ADC1, works alongside Wi-Fi).
+# ─────────────────────────────────────────────────────────────────────────────
+
+substitutions:
+  mute_pin: GPIO4
+  i2s_bclk_pin: GPIO5
+  i2s_lrclk_pin: GPIO6
+  i2s_dout_pin: GPIO7
+  rgb_led_pin: GPIO48
+  # Variants override this: PCM5102 = "false" (push-pull; XSMT needs <20 ns
+  # edges), MAX98357A = "true" (driving SD high selects left channel only).
+  # Defaults to open-drain so an unspecified build can never drive SD high.
+  mute_open_drain: "true"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # A heap assert in lwip (tlsf_malloc) crashed the device at FLAC stream
+      # start. Keep internal RAM free by sending allocations >=256 B to PSRAM.
+      # Not proven to be the fix, but harmless and stable over many stream
+      # starts (heap and PSRAM levels stay flat).
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "256"
+
+esphome:
+  # Nothing is playing at boot, so mute until playback starts.
+  on_boot:
+    priority: 600
+    then:
+      - script.execute: set_mute_pin
+
+psram:
+  mode: octal
+  speed: 80MHz
+  ignore_not_found: false
+
+packages:
+  base: !include base.yaml
+  diagnostics: !include diagnostics.yaml
+
+# SSID/password come from base.yaml (wifi_ssid / wifi_password).
+wifi:
+  # Radio sleep between beacons can jitter the audio stream.
+  power_save_mode: none
+  # Prototype: full-power TX bursts sagged the 3V3 rail feeding the PCM5102
+  # and clicked on reconnect; 8.5dB fixed it. Back at full power to test on
+  # the carrier PCB. Re-enable if clicks return.
+  # output_power: 8.5dB
+
+# Reports why the board last restarted (brownout, crash, OTA, power-on) to HA.
+debug:
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
+
+i2s_audio:
+  i2s_lrclk_pin: ${i2s_lrclk_pin}
+  i2s_bclk_pin: ${i2s_bclk_pin}
+
+speaker:
+  - platform: i2s_audio
+    id: dac_speaker
+    dac_type: external
+    i2s_dout_pin: ${i2s_dout_pin}
+    # Stereo for both variants. The MAX98357A downmixes (L+R)/2 in hardware.
+    channel: stereo
+    sample_rate: 48000
+    # Keep BCLK/LRCLK running between tracks so the DAC's PLL stays locked;
+    # stopping/restarting the clock causes pops at play start.
+    timeout: never
+
+  # The mixer exists for its ducking ramp: a gain stage after the volume
+  # slider, so ducking never moves the volume in HA / Music Assistant.
+  - platform: mixer
+    id: mixer_out
+    output_speaker: dac_speaker
+    task_stack_in_psram: true
+    source_speakers:
+      - id: media_input
+      # Unused. The mixer requires two inputs; this could carry announcements.
+      - id: spare_input
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Mute & ducking
+#
+# Hardware mute pin = user mute (Mute switch, or ducked to 50) OR not playing.
+#
+# duck(attenuation 0-50 dB, duration_seconds), callable from HA as esphome.<name>_duck:
+#   < 50  If muted: jump gain to -50 dB, release mute. Then ramp to attenuation.
+#   = 50  Ramp to -50 dB, jump to silence, pull mute. No-op if already muted.
+# fade_stop(duration_seconds): duck to 50, stop playback, reset attenuation to 0.
+#
+# The Attenuation number entity shows the current attenuation and sets it
+# instantly (no ramp) when changed from HA. Setting 50 mutes; setting < 50 on a
+# muted speaker unmutes.
+# ─────────────────────────────────────────────────────────────────────────────
+
+globals:
+  - id: ota_active
+    type: bool
+    initial_value: "false"
+  - id: user_muted
+    type: bool
+    initial_value: "false"
+  - id: playing
+    type: bool
+    initial_value: "false"
+  - id: attenuation_db
+    type: int
+    initial_value: "0"
+
+output:
+  - platform: gpio
+    id: mute_pin_out
+    # ON = muted (pin low).
+    inverted: true
+    pin:
+      number: ${mute_pin}
+      mode:
+        output: true
+        open_drain: ${mute_open_drain}
+        pullup: false
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Onboard RGB LED (diagnostics only, not exposed to HA as a light)
+#
+# Highest priority first:
+#   OTA update      purple, blinking with progress; green when written
+#   Identify        alternating red/blue for 5 s
+#   Signal LED on   Wi-Fi down: blinking red. Otherwise signal strength:
+#                     green >= -60 dBm, yellow >= -70, orange >= -80, red below
+#                   Blinks if no API client (e.g. HA) is connected.
+#   Signal LED off  dark
+# ─────────────────────────────────────────────────────────────────────────────
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    internal: true
+    pin: ${rgb_led_pin}
+    num_leds: 1
+    chipset: WS2812
+    rgb_order: GRB
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+    # Keep the dim colour mixes true.
+    gamma_correct: 1.0
+
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (id(ota_active) || id(identify_script).is_running()) return;
+          if (!id(signal_led).state) {
+            id(set_led).execute(0.0f, 0.0f, 0.0f);
+            return;
+          }
+          static bool phase = false;
+          phase = !phase;
+          auto *wifi = wifi::global_wifi_component;
+          if (!wifi->is_connected()) {
+            id(set_led).execute(phase ? 1.0f : 0.0f, 0.0f, 0.0f);
+            return;
+          }
+          if (!api::global_api_server->is_connected() && !phase) {
+            id(set_led).execute(0.0f, 0.0f, 0.0f);
+            return;
+          }
+          const int rssi = wifi->wifi_rssi();
+          if (rssi >= -60) id(set_led).execute(0.0f, 1.0f, 0.0f);
+          else if (rssi >= -70) id(set_led).execute(1.0f, 0.7f, 0.0f);
+          else if (rssi >= -80) id(set_led).execute(1.0f, 0.25f, 0.0f);
+          else id(set_led).execute(1.0f, 0.0f, 0.0f);
+
+ota:
+  - id: !extend ota_esphome
+    # The update blocks the main loop, so each step also runs the light's loop()
+    # by hand to push the colour out to the LED.
+    on_begin:
+      - lambda: |-
+          id(ota_active) = true;
+          id(identify_script).stop();
+          id(set_led).execute(0.6f, 0.0f, 1.0f);
+          id(status_led).loop();
+    on_progress:
+      - lambda: |-
+          static bool phase = false;
+          phase = !phase;
+          id(set_led).execute(phase ? 0.6f : 0.0f, 0.0f, phase ? 1.0f : 0.0f);
+          id(status_led).loop();
+    on_end:
+      - lambda: |-
+          id(set_led).execute(0.0f, 1.0f, 0.0f);
+          id(status_led).loop();
+    on_error:
+      - lambda: id(ota_active) = false;
+
+button:
+  - platform: template
+    name: "Identify"
+    device_class: identify
+    entity_category: config
+    on_press:
+      - script.execute: identify_script
+
+switch:
+  - platform: template
+    id: signal_led
+    name: "Signal Strength LED"
+    icon: mdi:led-on
+    entity_category: config
+    optimistic: true
+    # On by default so a new or offline speaker shows its state; the HA choice
+    # survives reboots.
+    restore_mode: RESTORE_DEFAULT_ON
+
+  - platform: template
+    id: mute
+    name: "Mute"
+    icon: mdi:volume-off
+    lambda: return id(user_muted);
+    # Instant. Unmuting returns to the current attenuation, or to 0 dB if it
+    # was muted by ducking to 50.
+    turn_on_action:
+      - script.stop: duck_script
+      - lambda: id(user_muted) = true;
+      - script.execute: set_mute_pin
+    turn_off_action:
+      - script.stop: duck_script
+      - if:
+          condition:
+            lambda: return id(attenuation_db) >= 50;
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_input
+                decibel_reduction: 0
+            - lambda: id(attenuation_db) = 0;
+            - component.update: attenuation_input
+      - lambda: id(user_muted) = false;
+      - script.execute: set_mute_pin
+
+number:
+  - platform: template
+    id: attenuation_input
+    name: "Attenuation"
+    icon: mdi:volume-minus
+    unit_of_measurement: dB
+    min_value: 0
+    max_value: 50
+    step: 1
+    mode: box
+    update_interval: never
+    lambda: return (float) id(attenuation_db);
+    set_action:
+      - script.execute:
+          id: duck_script
+          attenuation: !lambda return (int) x;
+          duration_ms: 0
+
+script:
+  # The only writer of the RGB LED. All zeros = off. Skips unchanged colours,
+  # and never saves light state to flash.
+  - id: set_led
+    parameters:
+      r: float
+      g: float
+      b: float
+    then:
+      - lambda: |-
+          static float last_r = -1, last_g = -1, last_b = -1;
+          if (r == last_r && g == last_g && b == last_b) return;
+          last_r = r;
+          last_g = g;
+          last_b = b;
+          const bool on = r > 0 || g > 0 || b > 0;
+          auto call = id(status_led).make_call();
+          call.set_state(on);
+          if (on) {
+            call.set_brightness(0.02f);
+            call.set_rgb(r, g, b);
+          }
+          call.set_transition_length(0);
+          call.set_save(false);
+          call.perform();
+
+  # Alternates red/blue for 5 s so a speaker can be picked out, then hands the
+  # LED back to the signal display. Pressing again restarts it.
+  - id: identify_script
+    mode: restart
+    then:
+      - repeat:
+          count: 10
+          then:
+            - script.execute: {id: set_led, r: 1.0, g: 0.0, b: 0.0}
+            - delay: 250ms
+            - script.execute: {id: set_led, r: 0.0, g: 0.0, b: 1.0}
+            - delay: 250ms
+      - script.execute: {id: set_led, r: 0.0, g: 0.0, b: 0.0}
+
+  # The only writer of the mute pin. The pin is derived from two inputs,
+  # user_muted and playing, so callers update those and run this rather than
+  # driving the pin directly (which could unmute against the other input).
+  - id: set_mute_pin
+    then:
+      - lambda: |-
+          if (id(user_muted) || !id(playing)) {
+            id(mute_pin_out).turn_on();
+          } else {
+            id(mute_pin_out).turn_off();
+          }
+      - lambda: id(mute).publish_state(id(user_muted));
+
+  - id: duck_script
+    # A new call interrupts a fade in flight; the ramp retargets from wherever
+    # it is.
+    mode: restart
+    parameters:
+      attenuation: int
+      duration_ms: int
+    then:
+      - if:
+          condition:
+            lambda: return attenuation >= 50;
+          then:
+            - if:
+                condition:
+                  lambda: return !id(user_muted);
+                then:
+                  - lambda: id(attenuation_db) = 50;
+                  - component.update: attenuation_input
+                  - mixer_speaker.apply_ducking:
+                      id: media_input
+                      decibel_reduction: 50
+                      duration: !lambda return duration_ms;
+                  - delay: !lambda return duration_ms;
+                  # 50 dB is the ESPHome max reduction; the mute pin gives true silence.
+                  - mixer_speaker.apply_ducking:
+                      id: media_input
+                      decibel_reduction: 50
+                  - lambda: id(user_muted) = true;
+                  - script.execute: set_mute_pin
+          else:
+            - if:
+                condition:
+                  lambda: return id(user_muted);
+                then:
+                  # Start from inaudible, not from whatever level was active
+                  # when the pin was pulled.
+                  - mixer_speaker.apply_ducking:
+                      id: media_input
+                      decibel_reduction: 50
+                  - lambda: id(user_muted) = false;
+                  - script.execute: set_mute_pin
+            - lambda: 'id(attenuation_db) = attenuation < 0 ? 0 : attenuation;'
+            - component.update: attenuation_input
+            - mixer_speaker.apply_ducking:
+                id: media_input
+                decibel_reduction: !lambda 'return attenuation < 0 ? 0 : attenuation;'
+                duration: !lambda return duration_ms;
+
+  - id: fade_stop_script
+    mode: restart
+    parameters:
+      duration_ms: int
+    then:
+      - script.execute:
+          id: duck_script
+          attenuation: 50
+          duration_ms: !lambda return duration_ms;
+      - script.wait: duck_script
+      - media_player.stop: speaker_player
+      # Ready for the next play: full level, pin follows playback again.
+      - mixer_speaker.apply_ducking:
+          id: media_input
+          decibel_reduction: 0
+      - lambda: |-
+          id(attenuation_db) = 0;
+          id(user_muted) = false;
+      - component.update: attenuation_input
+      - script.execute: set_mute_pin
+
+api:
+  actions:
+    - action: duck
+      description: Ramp the volume reduction to a target level; 50 dB mutes.
+      variables:
+        attenuation:
+          type: int
+          description: Attenuation (dB), 0-50
+        duration_seconds:
+          type: float
+          description: Duration (seconds)
+      then:
+        - script.execute:
+            id: duck_script
+            attenuation: !lambda return attenuation;
+            duration_ms: !lambda return (int) (duration_seconds * 1000);
+    - action: fade_stop
+      description: Fade to silence, stop playback, then reset attenuation to 0.
+      variables:
+        duration_seconds:
+          type: float
+          description: Duration (seconds)
+      then:
+        - script.execute:
+            id: fade_stop_script
+            duration_ms: !lambda return (int) (duration_seconds * 1000);
+
+sendspin:
+
+media_source:
+  - platform: sendspin
+    id: sendspin_source
+
+media_player:
+  - platform: speaker_source
+    id: speaker_player
+    name: None
+    volume_initial: 0.3
+    media_pipeline:
+      speaker: media_input
+      format: FLAC
+      sources:
+        - sendspin_source
+    # Pin stays muted while paused/idle to kill idle noise.
+    on_play:
+      - lambda: id(playing) = true;
+      - script.execute: set_mute_pin
+    on_pause:
+      - lambda: id(playing) = false;
+      - script.execute: set_mute_pin
+    on_idle:
+      - lambda: id(playing) = false;
+      - script.execute: set_mute_pin

@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-living-room
+  friendly_name: Living Room Speaker
+  ap_ssid: Living Room Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_pcm5102.yaml

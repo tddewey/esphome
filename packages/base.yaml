@@ -10,6 +10,7 @@ api:
 
 ota:
   - platform: esphome
+    id: ota_esphome
     password: !secret ota_password
 
 wifi:

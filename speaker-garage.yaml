@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-garage
+  friendly_name: Garage Speaker
+  ap_ssid: Garage Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_pcm5102.yaml

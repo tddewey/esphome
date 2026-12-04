@@ -1,0 +1,15 @@
+# Sendspin speaker — PCM5102 variant (line-level out to an external amp)
+# ─────────────────────────────────────────────────────────────────────────────
+# ESP32-S3 N16R8 devkit   16MB quad flash, 8MB octal PSRAM
+# PCM5102 I2S DAC board   No I2C/control interface; line-level output
+#
+# SCK → GND on the carrier (DAC derives its clock from BCLK via its PLL).
+# FLT/DEMP/FMT pads set by the carrier PCB. XSMT is driven by GPIO4
+# (push-pull): high = unmuted, low = soft mute.
+# ─────────────────────────────────────────────────────────────────────────────
+
+substitutions:
+  mute_open_drain: "false"
+
+packages:
+  core: !include sendspin_speaker.yaml

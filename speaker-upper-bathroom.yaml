@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-upper-bathroom
+  friendly_name: Upper Bathroom Speaker
+  ap_ssid: Upper Bathroom Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_max98357a.yaml

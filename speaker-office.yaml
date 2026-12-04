@@ -1,0 +1,7 @@
+substitutions:
+  name: speaker-office
+  friendly_name: Office Speaker
+  ap_ssid: Office Speaker
+
+packages:
+  speaker: !include packages/sendspin_speaker_pcm5102.yaml
