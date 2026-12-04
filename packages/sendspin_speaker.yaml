@@ -12,6 +12,7 @@
 #   GPIO5  → BCLK
 #   GPIO6  → LRCLK
 #   GPIO7  → DIN
+#   GPIO48 → onboard WS2812 RGB LED on the dev board (GPIO38 on some revisions)
 #
 # Avoid on N16R8: GPIO26-37 (flash/octal PSRAM), GPIO0/3/45/46 (strapping),
 # GPIO19/20 (USB).
@@ -22,6 +23,7 @@ substitutions:
   i2s_bclk_pin: GPIO5
   i2s_lrclk_pin: GPIO6
   i2s_dout_pin: GPIO7
+  rgb_led_pin: GPIO48
   # Variants override this: PCM5102 = "false" (push-pull; XSMT needs <20 ns
   # edges), MAX98357A = "true" (driving SD high selects left channel only).
   # Defaults to open-drain so an unspecified build can never drive SD high.
@@ -55,11 +57,8 @@ packages:
   base: !include base.yaml
   diagnostics: !include diagnostics.yaml
 
-# The speaker fleet is on a different network from the other devices. These
-# override the credentials from base.yaml.
+# SSID/password come from base.yaml (wifi_ssid / wifi_password).
 wifi:
-  ssid: !secret wifi_ssid_fruitwood
-  password: !secret wifi_password_fruitwood
   # Radio sleep between beacons can jitter the audio stream.
   power_save_mode: none
   # Prototype: full-power TX bursts sagged the 3V3 rail feeding the PCM5102
@@ -110,6 +109,9 @@ speaker:
 # ─────────────────────────────────────────────────────────────────────────────
 
 globals:
+  - id: ota_active
+    type: bool
+    initial_value: "false"
   - id: user_muted
     type: bool
     initial_value: "false"
@@ -132,7 +134,99 @@ output:
         open_drain: ${mute_open_drain}
         pullup: false
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Onboard RGB LED (diagnostics only, not exposed to HA as a light)
+#
+# Highest priority first:
+#   OTA update      purple, blinking with progress; green when written
+#   Identify        alternating red/blue for 5 s
+#   Signal LED on   Wi-Fi down: blinking red. Otherwise signal strength:
+#                     green >= -60 dBm, yellow >= -70, orange >= -80, red below
+#                   Blinks if no API client (e.g. HA) is connected.
+#   Signal LED off  dark
+# ─────────────────────────────────────────────────────────────────────────────
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    internal: true
+    pin: ${rgb_led_pin}
+    num_leds: 1
+    chipset: WS2812
+    rgb_order: GRB
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+    # Keep the dim colour mixes true.
+    gamma_correct: 1.0
+
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if (id(ota_active) || id(identify_script).is_running()) return;
+          if (!id(signal_led).state) {
+            id(set_led).execute(0.0f, 0.0f, 0.0f);
+            return;
+          }
+          static bool phase = false;
+          phase = !phase;
+          auto *wifi = wifi::global_wifi_component;
+          if (!wifi->is_connected()) {
+            id(set_led).execute(phase ? 1.0f : 0.0f, 0.0f, 0.0f);
+            return;
+          }
+          if (!api::global_api_server->is_connected() && !phase) {
+            id(set_led).execute(0.0f, 0.0f, 0.0f);
+            return;
+          }
+          const int rssi = wifi->wifi_rssi();
+          if (rssi >= -60) id(set_led).execute(0.0f, 1.0f, 0.0f);
+          else if (rssi >= -70) id(set_led).execute(1.0f, 0.7f, 0.0f);
+          else if (rssi >= -80) id(set_led).execute(1.0f, 0.25f, 0.0f);
+          else id(set_led).execute(1.0f, 0.0f, 0.0f);
+
+ota:
+  - id: !extend ota_esphome
+    # The update blocks the main loop, so each step also runs the light's loop()
+    # by hand to push the colour out to the LED.
+    on_begin:
+      - lambda: |-
+          id(ota_active) = true;
+          id(identify_script).stop();
+          id(set_led).execute(0.6f, 0.0f, 1.0f);
+          id(status_led).loop();
+    on_progress:
+      - lambda: |-
+          static bool phase = false;
+          phase = !phase;
+          id(set_led).execute(phase ? 0.6f : 0.0f, 0.0f, phase ? 1.0f : 0.0f);
+          id(status_led).loop();
+    on_end:
+      - lambda: |-
+          id(set_led).execute(0.0f, 1.0f, 0.0f);
+          id(status_led).loop();
+    on_error:
+      - lambda: id(ota_active) = false;
+
+button:
+  - platform: template
+    name: "Identify"
+    device_class: identify
+    entity_category: config
+    on_press:
+      - script.execute: identify_script
+
 switch:
+  - platform: template
+    id: signal_led
+    name: "Signal Strength LED"
+    icon: mdi:led-on
+    entity_category: config
+    optimistic: true
+    # On by default so a new or offline speaker shows its state; the HA choice
+    # survives reboots.
+    restore_mode: RESTORE_DEFAULT_ON
+
   - platform: template
     id: mute
     name: "Mute"
@@ -177,6 +271,45 @@ number:
           duration_ms: 0
 
 script:
+  # The only writer of the RGB LED. All zeros = off. Skips unchanged colours,
+  # and never saves light state to flash.
+  - id: set_led
+    parameters:
+      r: float
+      g: float
+      b: float
+    then:
+      - lambda: |-
+          static float last_r = -1, last_g = -1, last_b = -1;
+          if (r == last_r && g == last_g && b == last_b) return;
+          last_r = r;
+          last_g = g;
+          last_b = b;
+          const bool on = r > 0 || g > 0 || b > 0;
+          auto call = id(status_led).make_call();
+          call.set_state(on);
+          if (on) {
+            call.set_brightness(0.2f);
+            call.set_rgb(r, g, b);
+          }
+          call.set_transition_length(0);
+          call.set_save(false);
+          call.perform();
+
+  # Alternates red/blue for 5 s so a speaker can be picked out, then hands the
+  # LED back to the signal display. Pressing again restarts it.
+  - id: identify_script
+    mode: restart
+    then:
+      - repeat:
+          count: 10
+          then:
+            - script.execute: {id: set_led, r: 1.0, g: 0.0, b: 0.0}
+            - delay: 250ms
+            - script.execute: {id: set_led, r: 0.0, g: 0.0, b: 1.0}
+            - delay: 250ms
+      - script.execute: {id: set_led, r: 0.0, g: 0.0, b: 0.0}
+
   # The only writer of the mute pin. The pin is derived from two inputs,
   # user_muted and playing, so callers update those and run this rather than
   # driving the pin directly (which could unmute against the other input).
