@@ -16,6 +16,9 @@
 #
 # Avoid on N16R8: GPIO26-37 (flash/octal PSRAM), GPIO0/3/45/46 (strapping),
 # GPIO19/20 (USB).
+#
+# Next carrier revision: add rail voltage sensing, 100k/100k dividers with
+# 100nF to GND: 5V → GPIO1, 3V3 → GPIO2 (ADC1, works alongside Wi-Fi).
 # ─────────────────────────────────────────────────────────────────────────────
 
 substitutions:
@@ -65,6 +68,14 @@ wifi:
   # and clicked on reconnect; 8.5dB fixed it. Back at full power to test on
   # the carrier PCB. Re-enable if clicks return.
   # output_power: 8.5dB
+
+# Reports why the board last restarted (brownout, crash, OTA, power-on) to HA.
+debug:
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
 
 i2s_audio:
   i2s_lrclk_pin: ${i2s_lrclk_pin}
@@ -289,7 +300,7 @@ script:
           auto call = id(status_led).make_call();
           call.set_state(on);
           if (on) {
-            call.set_brightness(0.2f);
+            call.set_brightness(0.02f);
             call.set_rgb(r, g, b);
           }
           call.set_transition_length(0);
